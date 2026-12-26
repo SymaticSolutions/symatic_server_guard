@@ -52,16 +52,16 @@ The scripts are designed primarily for servers that use Firewalld and systemd. T
 Review the source and default protected lists before installing it:
 
 ```bash
-sudo less /var/www/html/symatic_server_guard/symatic_guard
-sudo less /var/www/html/symatic_server_guard/symatic_cpu_reaper
-sudo less /var/www/html/symatic_server_guard/symatic_cpu_reaper.service
+sudo less {project_directory}/symatic_server_guard/symatic_guard
+sudo less {project_directory}/symatic_server_guard/symatic_cpu_reaper
+sudo less {project_directory}/symatic_server_guard/symatic_cpu_reaper.service
 ```
 
 ### 2. Install Symatic Guard
 
 ```bash
 sudo install -o root -g root -m 0755 \
-  /var/www/html/symatic_server_guard/symatic_guard \
+  {project_directory}/symatic_server_guard/symatic_guard \
   /usr/local/bin/symatic_guard
 ```
 
@@ -78,11 +78,11 @@ Review `/var/lib/symatic_guard/flags.json` before enabling automatic blocking or
 
 ```bash
 sudo install -o root -g root -m 0755 \
-  /var/www/html/symatic_server_guard/symatic_cpu_reaper \
+  {project_directory}/symatic_server_guard/symatic_cpu_reaper \
   /usr/local/bin/symatic_cpu_reaper
 
 sudo install -o root -g root -m 0644 \
-  /var/www/html/symatic_server_guard/symatic_cpu_reaper.service \
+  {project_directory}/symatic_server_guard/symatic_cpu_reaper.service \
   /etc/systemd/system/symatic-cpu-reaper.service
 
 sudo systemctl daemon-reload
