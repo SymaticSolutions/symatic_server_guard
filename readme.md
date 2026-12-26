@@ -63,6 +63,8 @@ sudo less {project_directory}/symatic_server_guard/symatic_cpu_reaper.service
 sudo install -o root -g root -m 0755 \
   {project_directory}/symatic_server_guard/symatic_guard \
   /usr/local/bin/symatic_guard
+
+sudo chmod +x /usr/local/bin/symatic_guard
 ```
 
 On its first run, Symatic Guard creates:
@@ -80,6 +82,8 @@ Review `/var/lib/symatic_guard/flags.json` before enabling automatic blocking or
 sudo install -o root -g root -m 0755 \
   {project_directory}/symatic_server_guard/symatic_cpu_reaper \
   /usr/local/bin/symatic_cpu_reaper
+
+sudo chmod +x /usr/local/bin/symatic_cpu_reaper
 
 sudo install -o root -g root -m 0644 \
   {project_directory}/symatic_server_guard/symatic_cpu_reaper.service \
@@ -140,7 +144,7 @@ sudo systemctl disable symatic-cpu-reaper.service
 Run Symatic Guard interactively:
 
 ```bash
-sudo /usr/local/bin/symatic_guard
+sudo symatic_guard
 ```
 
 The menu refreshes findings and provides these actions:
@@ -158,7 +162,7 @@ The menu refreshes findings and provides these actions:
 ### One-time scan
 
 ```bash
-sudo /usr/local/bin/symatic_guard --scan
+sudo symatic_guard --scan
 ```
 
 The exit status is `1` when any finding has `RED` severity and `0` otherwise.
@@ -166,19 +170,19 @@ The exit status is `1` when any finding has `RED` severity and `0` otherwise.
 Enable automatic socket blocking for a one-time scan:
 
 ```bash
-sudo /usr/local/bin/symatic_guard --scan --auto-block
+sudo symatic_guard --scan --auto-block
 ```
 
 Enable the Symatic Guard CPU reaping path for a one-time scan:
 
 ```bash
-sudo /usr/local/bin/symatic_guard --scan --reap-cpu
+sudo symatic_guard --scan --reap-cpu
 ```
 
 Both options can be used together:
 
 ```bash
-sudo /usr/local/bin/symatic_guard --scan --auto-block --reap-cpu
+sudo symatic_guard --scan --auto-block --reap-cpu
 ```
 
 ### Daemon mode
@@ -186,16 +190,16 @@ sudo /usr/local/bin/symatic_guard --scan --auto-block --reap-cpu
 Run every 5 minutes:
 
 ```bash
-sudo /usr/local/bin/symatic_guard --daemon
+sudo symatic_guard --daemon
 ```
 
 Run every 60 seconds or with automatic actions:
 
 ```bash
-sudo /usr/local/bin/symatic_guard --daemon --interval 60
-sudo /usr/local/bin/symatic_guard --daemon --interval 300 --auto-block
-sudo /usr/local/bin/symatic_guard --daemon --interval 300 --reap-cpu
-sudo /usr/local/bin/symatic_guard --daemon --interval 300 --auto-block --reap-cpu
+sudo symatic_guard --daemon --interval 60
+sudo symatic_guard --daemon --interval 300 --auto-block
+sudo symatic_guard --daemon --interval 300 --reap-cpu
+sudo symatic_guard --daemon --interval 300 --auto-block --reap-cpu
 ```
 
 Daemon mode enforces a minimum interval of 30 seconds, even if `--interval` is set lower.
