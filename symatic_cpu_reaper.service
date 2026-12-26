@@ -1,0 +1,15 @@
+[Unit]
+Description=Symatic Sustained CPU Reaper
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/symatic_cpu_reaper
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+# Path: /etc/systemd/system/symatic-cpu-reaper.service
+# sudo systemctl daemon-reload
+# sudo systemctl enable --now symatic-cpu-reaper.service

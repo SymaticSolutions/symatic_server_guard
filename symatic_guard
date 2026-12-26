@@ -1,0 +1,931 @@
+#!/usr/bin/env python3
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
+# version 2.1 - Fixed auth log path/timezone windowing, ss parser fallback,
+# summary telemetry output, and cpu_streaks tracking.
+
+STATE_DIR = "/var/lib/symatic_guard"
+QUARANTINE_DIR = "/root/symatic_guard_quarantine"
+STATE_FILE = os.path.join(STATE_DIR, "flags.json")
+PTR_CACHE_FILE = os.path.join(STATE_DIR, "ptr_cache.json")
+LOG_FILE = "/var/log/symatic_guard.log"
+
+MAIL_PORTS = {"25", "465", "587", "993", "995", "143", "110"}
+PROTECTED_PORTS = {"22", "80", "443", "8090", "25", "465", "587", "993", "995", "143", "110"}
+
+DEFAULT_FLAGS = {
+    "green_ips": ["110.226.115.237"],
+    "green_cidrs": [],
+    "red_ips": [],
+    "red_ip_expiry": {},
+    "green_units": [
+        "lscpd.service", "lshttpd.service", "firewalld.service",
+        "fail2ban.service", "mariadb.service", "postfix.service", "dovecot.service",
+        "pdns.service", "redis-server.service", "lsmcd.service"
+    ],
+    "red_units": ["moneroocean_miner.service"],
+    "green_procs": [
+        "sshd", "lscpd", "lshttpd", "litespeed", "lswsgi", "lsphp",
+        "mariadbd", "mysqld", "master", "smtpd", "cleanup", "qmgr",
+        "dovecot", "imap-login", "imap", "auth", "opendkim",
+        "pure-ftpd-mysql", "redis-server", "spamd", "MailScanner",
+        "fail2ban-server", "pdns_server", "systemd-journald"
+    ],
+    "protected_proc_prefixes": [
+        "/usr/local/CyberCP/",
+        "/usr/local/lsws/",
+        "/usr/local/lscp/",
+        "/opt/imunify",
+        "/usr/sbin/mysqld",
+        "/usr/sbin/mariadbd",
+    ],
+    "auth_log_paths": ["/var/log/auth.log", "/var/log/secure"],
+    "auth_log_is_utc": True,
+    "auth_window_minutes": 30,
+    "auth_spike_threshold": 50,
+    "auth_spike_red_threshold": 200,
+    "red_ip_ttl_hours": 72,
+    "cpu_reap_enabled": True,
+    "cpu_reap_min_age_seconds": 300,      # 5 minutes default
+    "cpu_reap_cpu_threshold": 85.0,
+    "cpu_reap_samples_required": 3,       # must exceed across multiple daemon ticks
+    "ptr_cache_ttl_seconds": 86400,
+    "max_auto_blocks_per_run": 10,
+    "firewalld_use_runtime_first": True,
+    "auto_flag_ssh_to_red": False,        # kept off by default; let fail2ban handle SSH floods
+}
+
+MONTH_MAP = {
+    "Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
+    "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
+}
+
+
+def normalize_ip(ip):
+    if not ip:
+        return ""
+    s = ip.strip().strip("[]")
+    if "%" in s:
+        s = s.split("%", 1)[0]
+    if s.lower().startswith("::ffff:"):
+        tail = s.split(":")[-1]
+        if "." in tail:
+            s = tail
+    try:
+        addr = ipaddress.ip_address(s)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+            return str(addr.ipv4_mapped)
+        return str(addr)
+    except ValueError:
+        return s
+
+
+def ip_family(ip):
+    norm = normalize_ip(ip)
+    try:
+        addr = ipaddress.ip_address(norm)
+        return "ipv6" if isinstance(addr, ipaddress.IPv6Address) else "ipv4"
+    except ValueError:
+        return "ipv6" if ":" in norm else "ipv4"
+
+
+def is_valid_ipv4_or_v6(ip):
+    norm = normalize_ip(ip)
+    if not norm:
+        return False
+    try:
+        ipaddress.ip_address(norm)
+        return True
+    except ValueError:
+        return False
+
+
+def is_local_or_self_ip(ip):
+    norm = normalize_ip(ip)
+    if not norm:
+        return False
+    if norm.startswith(("127.", "199.241.138.")):
+        return True
+    try:
+        addr = ipaddress.ip_address(norm)
+        return addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast
+    except ValueError:
+        return norm in ("::1",)
+
+
+def ip_in_green_cidrs(ip, flags):
+    norm = normalize_ip(ip)
+    if not norm:
+        return False
+    try:
+        addr = ipaddress.ip_address(norm)
+    except ValueError:
+        return False
+    for cidr in flags.get("green_cidrs", []):
+        try:
+            net = ipaddress.ip_network(cidr, strict=False)
+            if addr.version == net.version and addr in net:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def run_cmd(args, timeout=10):
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+        return p.returncode, p.stdout, p.stderr
+    except Exception as e:
+        return 1, "", str(e)
+
+
+def atomic_write_json(path, payload):
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, sort_keys=True)
+    os.replace(tmp_path, path)
+
+
+def load_flags():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    os.makedirs(QUARANTINE_DIR, exist_ok=True)
+    if not os.path.exists(STATE_FILE):
+        data = json.loads(json.dumps(DEFAULT_FLAGS))
+        save_flags(data)
+        return data
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        data = json.loads(json.dumps(DEFAULT_FLAGS))
+
+    for k, v in DEFAULT_FLAGS.items():
+        if k not in data:
+            data[k] = json.loads(json.dumps(v)) if isinstance(v, (list, dict)) else v
+
+    data["green_ips"] = sorted({normalize_ip(x) for x in data.get("green_ips", []) if is_valid_ipv4_or_v6(x)})
+    data["red_ips"] = sorted({normalize_ip(x) for x in data.get("red_ips", []) if is_valid_ipv4_or_v6(x)})
+    if not isinstance(data.get("red_ip_expiry"), dict):
+        data["red_ip_expiry"] = {}
+    return data
+
+
+def save_flags(data):
+    data["green_ips"] = sorted({normalize_ip(x) for x in data.get("green_ips", []) if is_valid_ipv4_or_v6(x)})
+    data["red_ips"] = sorted({normalize_ip(x) for x in data.get("red_ips", []) if is_valid_ipv4_or_v6(x)})
+    atomic_write_json(STATE_FILE, data)
+
+
+def log_event(category, severity, msg):
+    os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with open(LOG_FILE, "a", encoding="utf-8") as f:
+        f.write(f"{ts} [{category}] [{severity}] {msg}\n")
+
+
+def detect_login_ips():
+    found = []
+    for env_key in ("SSH_CLIENT", "SSH_CONNECTION"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            ip = normalize_ip(val.split()[0])
+            if is_valid_ipv4_or_v6(ip) and not is_local_or_self_ip(ip):
+                found.append(ip)
+    rc, out, _ = run_cmd(["who", "-u"], timeout=2)
+    if rc == 0 and out:
+        for m in re.finditer(r"\(([0-9a-fA-F:.%]+)\)", out):
+            ip = normalize_ip(m.group(1))
+            if is_valid_ipv4_or_v6(ip) and not is_local_or_self_ip(ip):
+                found.append(ip)
+    return list(dict.fromkeys(found))
+
+
+def detect_login_ip(_flags=None):
+    ips = detect_login_ips()
+    return ips[0] if ips else ""
+
+
+def is_protected_ip(ip, flags):
+    norm = normalize_ip(ip)
+    if not norm or is_local_or_self_ip(norm):
+        return True
+    if norm in {normalize_ip(x) for x in flags.get("green_ips", [])}:
+        return True
+    if norm in set(detect_login_ips()):
+        return True
+    if ip_in_green_cidrs(norm, flags):
+        return True
+    return False
+
+
+def ensure_login_ip_green(flags):
+    ips = detect_login_ips()
+    if not ips:
+        return ""
+    changed = False
+    green_set = {normalize_ip(x) for x in flags.get("green_ips", [])}
+    red_set = {normalize_ip(x) for x in flags.get("red_ips", [])}
+    expiry = dict(flags.get("red_ip_expiry", {}))
+    for ip in ips:
+        if ip not in green_set:
+            green_set.add(ip)
+            changed = True
+        if ip in red_set:
+            red_set.discard(ip)
+            expiry.pop(ip, None)
+            changed = True
+    if changed:
+        flags["green_ips"] = sorted(green_set)
+        flags["red_ips"] = sorted(red_set)
+        flags["red_ip_expiry"] = expiry
+        save_flags(flags)
+        log_event("FLAGS", "INFO", f"protected active SSH login IP(s) in green_ips: {','.join(ips)}")
+    return ips[0]
+
+
+def prune_expired_red_ips(flags):
+    now = int(time.time())
+    expiry = dict(flags.get("red_ip_expiry", {}))
+    red_set = {normalize_ip(x) for x in flags.get("red_ips", []) if is_valid_ipv4_or_v6(x)}
+    expired = [ip for ip, exp in expiry.items() if isinstance(exp, (int, float)) and exp <= now]
+    if expired:
+        for ip in expired:
+            expiry.pop(ip, None)
+            red_set.discard(normalize_ip(ip))
+            unblock_ip_firewalld(ip, permanent=False)
+        flags["red_ips"] = sorted(red_set)
+        flags["red_ip_expiry"] = expiry
+        save_flags(flags)
+        log_event("FLAGS", "INFO", f"expired TTL red_ips: {','.join(expired)}")
+
+
+def add_red_ip_with_ttl(flags, ip, ttl_hours=None, reason="manual"):
+    norm = normalize_ip(ip)
+    if not is_valid_ipv4_or_v6(norm) or is_protected_ip(norm, flags):
+        return False
+    ttl = flags.get("red_ip_ttl_hours", 72) if ttl_hours is None else ttl_hours
+    exp = int(time.time()) + int(ttl * 3600)
+    red_set = {normalize_ip(x) for x in flags.get("red_ips", [])}
+    red_set.add(norm)
+    expiry = dict(flags.get("red_ip_expiry", {}))
+    expiry[norm] = exp
+    flags["red_ips"] = sorted(red_set)
+    flags["red_ip_expiry"] = expiry
+    save_flags(flags)
+    log_event("FLAGS", "RED", f"red-flagged {norm} ttl_hours={ttl} reason={reason}")
+    return True
+
+
+def remove_ip_from_flags(flags, ip, scope="both"):
+    norm = normalize_ip(ip)
+    removed = []
+    green_norm = {normalize_ip(x) for x in flags.get("green_ips", [])}
+    red_norm = {normalize_ip(x) for x in flags.get("red_ips", [])}
+    expiry = dict(flags.get("red_ip_expiry", {}))
+    if scope in ("both", "green") and norm in green_norm:
+        flags["green_ips"] = sorted(x for x in green_norm if x != norm)
+        removed.append("green")
+    if scope in ("both", "red") and norm in red_norm:
+        flags["red_ips"] = sorted(x for x in red_norm if x != norm)
+        expiry.pop(norm, None)
+        flags["red_ip_expiry"] = expiry
+        removed.append("red")
+    if removed:
+        save_flags(flags)
+        log_event("FLAGS", "INFO", f"removed IP {norm} from {', '.join(removed)}")
+    return removed
+
+
+def block_ip_firewalld(ip, flags=None, permanent=False):
+    norm = normalize_ip(ip)
+    if not is_valid_ipv4_or_v6(norm):
+        return False
+    if flags is not None and is_protected_ip(norm, flags):
+        log_event("SOCKETS", "INFO", f"skipped firewalld block for protected IP: {norm}")
+        return False
+    fam = ip_family(norm)
+    rule = f'rule family="{fam}" source address="{norm}" drop'
+    if permanent:
+        rc, _, err = run_cmd(["firewall-cmd", "--permanent", f"--add-rich-rule={rule}"])
+        run_cmd(["firewall-cmd", "--reload"])
+    else:
+        rc, _, err = run_cmd(["firewall-cmd", f"--add-rich-rule={rule}"])
+        if rc != 0:
+            # Fallback if runtime rule already exists or zone differs
+            return False
+    log_event("SOCKETS", "RED", f"blocked IP in firewalld ({fam}, permanent={permanent}): {norm}")
+    return True
+
+
+def unblock_ip_firewalld(ip, permanent=True):
+    norm = normalize_ip(ip)
+    if not is_valid_ipv4_or_v6(norm):
+        return
+    fam = ip_family(norm)
+    rule = f'rule family="{fam}" source address="{norm}" drop'
+    run_cmd(["firewall-cmd", f"--remove-rich-rule={rule}"])
+    if permanent:
+        run_cmd(["firewall-cmd", "--permanent", f"--remove-rich-rule={rule}"])
+        run_cmd(["firewall-cmd", "--reload"])
+    log_event("SOCKETS", "INFO", f"removed firewalld rich rule for IP ({fam}): {norm}")
+
+
+def load_ptr_cache():
+    if not os.path.exists(PTR_CACHE_FILE):
+        return {}
+    try:
+        with open(PTR_CACHE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_ptr_cache(cache):
+    try:
+        atomic_write_json(PTR_CACHE_FILE, cache)
+    except Exception:
+        pass
+
+
+def ptr_lookup(ip, flags=None, cache=None):
+    norm = normalize_ip(ip)
+    if not norm:
+        return ""
+    ttl = int((flags or DEFAULT_FLAGS).get("ptr_cache_ttl_seconds", 86400))
+    now = int(time.time())
+    if cache is not None and norm in cache:
+        entry = cache[norm]
+        if isinstance(entry, dict) and now - entry.get("ts", 0) < ttl:
+            return entry.get("host", "no-ptr")
+    old_timeout = socket.getdefaulttimeout()
+    socket.setdefaulttimeout(0.8)
+    try:
+        host, _, _ = socket.gethostbyaddr(norm)
+    except Exception:
+        host = "no-ptr"
+    finally:
+        socket.setdefaulttimeout(old_timeout)
+    if cache is not None:
+        cache[norm] = {"host": host, "ts": now}
+    return host
+
+
+def log_hits(ip):
+    raw = (ip or "").strip()
+    norm = normalize_ip(raw)
+    needles = [x for x in dict.fromkeys([norm, raw]) if x and re.match(r"^[0-9a-fA-F:.]+$", x)]
+    if not needles:
+        return []
+    hits = []
+    for path in ("/var/log/mail.log", "/var/log/maillog", "/var/log/auth.log"):
+        if not os.path.exists(path):
+            continue
+        matched_lines = []
+        for needle in needles:
+            rc, out, _ = run_cmd(["grep", "-F", needle, path], timeout=4)
+            if rc == 0 and out.strip():
+                matched_lines.extend(out.strip().splitlines())
+        if matched_lines:
+            deduped = list(dict.fromkeys(matched_lines))
+            hits.append(f"{os.path.basename(path)}:{len(deduped)} ({deduped[-1][-80:]})")
+    return hits
+
+
+def proc_details(pid):
+    if not pid or not pid.isdigit():
+        return {"exe": "", "cmdline": "", "fileless": False}
+    exe_target = ""
+    try:
+        exe_target = os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        pass
+    cmdline = ""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            cmdline = f.read().replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+    except OSError:
+        pass
+    fileless = ("memfd" in exe_target) or ("(deleted)" in exe_target)
+    return {"exe": exe_target, "cmdline": cmdline[:140], "fileless": fileless}
+
+
+def analyze_ip(ip, local_port, state, pid, flags, ptr_cache=None):
+    norm = normalize_ip(ip)
+    red_set = {normalize_ip(x) for x in flags.get("red_ips", [])}
+    pinfo = proc_details(pid)
+    ptr = ptr_lookup(norm, flags=flags, cache=ptr_cache)
+    hits = log_hits(ip)
+    evidence = [f"ptr={ptr}", f"lport={local_port or '?'}", f"exe={pinfo['exe'] or 'n/a'}"]
+    if norm != (ip or "").strip():
+        evidence.append(f"raw_ip={ip}")
+    if pinfo["cmdline"]:
+        evidence.append(f"cmd={pinfo['cmdline']}")
+    if hits:
+        evidence.append("logs=" + " | ".join(hits[:2]))
+
+    if pinfo["fileless"] or norm in red_set:
+        return "RED", "FILELESS_OR_RED_IP", evidence
+    if state == "ESTAB" and local_port in MAIL_PORTS and any(h.startswith(("mail.log:", "maillog:")) for h in hits):
+        return "INFO", "LIKELY_MAIL_PEER", evidence
+    if any(h.startswith("auth.log:") for h in hits) and "preauth" in " ".join(hits):
+        return "WARN", "SSH_PREAUTH_SCANNER", evidence
+    return "WARN", "UNVERIFIED_SOCKET", evidence
+
+
+def get_firewalld_blocked_ips():
+    blocked = set()
+    for args in (
+        ["firewall-cmd", "--list-rich-rules"],
+        ["firewall-cmd", "--permanent", "--list-rich-rules"],
+    ):
+        rc, out, _ = run_cmd(args, timeout=5)
+        if rc != 0 or not out:
+            continue
+        for line in out.splitlines():
+            if "drop" not in line and "reject" not in line:
+                continue
+            m = re.search(r'address="([^"]+)"', line)
+            if m:
+                blocked.add(normalize_ip(m.group(1).split("/")[0]))
+    return blocked
+
+
+def split_host_port(addr):
+    addr = addr.strip()
+    if not addr:
+        return "", ""
+    if addr.startswith("[") and "]:" in addr:
+        host, port = addr[1:].rsplit("]:", 1)
+        return normalize_ip(host), port
+    if ":" in addr:
+        host, port = addr.rsplit(":", 1)
+        return normalize_ip(host.strip("[]")), port
+    return normalize_ip(addr), ""
+
+
+def check_sockets(flags, ptr_cache=None):
+    findings = []
+    _, out, _ = run_cmd(["ss", "-tunap"])
+    blocked_ips = get_firewalld_blocked_ips()
+    login_ips = set(detect_login_ips())
+    green_set = {normalize_ip(x) for x in flags.get("green_ips", [])} | login_ips
+    red_set = {normalize_ip(x) for x in flags.get("red_ips", [])}
+
+    for line in out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        state = parts[1]
+        local = parts[4]
+        peer = parts[5] if len(parts) > 5 else ""
+        _, local_port = split_host_port(local)
+        peer_ip, _ = split_host_port(peer)
+        proc_match = re.findall(r'"([^"]+)",pid=(\d+)', line)
+        if not proc_match:
+            proc_match = re.findall(r'\(\("([^"]+)",pid=(\d+)', line)
+            proc_match = [(n, p) for n, p in proc_match]
+        proc = f"{proc_match[0][0]}({proc_match[0][1]})" if proc_match else "unknown"
+        pid = proc_match[0][1] if proc_match else ""
+        proc_name = proc_match[0][0] if proc_match else ""
+
+        pinfo = proc_details(pid)
+
+        if proc_name == "litespeed" and not pinfo["fileless"] and peer_ip not in red_set:
+            continue
+
+        is_external_estab = (
+            state == "ESTAB"
+            and peer_ip
+            and not is_local_or_self_ip(peer_ip)
+            and peer_ip not in green_set
+            and not ip_in_green_cidrs(peer_ip, flags)
+        )
+
+        if peer_ip in blocked_ips and not pinfo["fileless"]:
+            continue
+        if pinfo["fileless"] or peer_ip in red_set or is_external_estab:
+            sev, verdict, evidence = analyze_ip(peer_ip, local_port, state, pid, flags, ptr_cache=ptr_cache)
+            if sev == "INFO":
+                continue
+            auth_hits = next(
+                (ev.split("auth.log:", 1)[1].split(" ", 1)[0]
+                 for ev in evidence if "auth.log:" in ev),
+                "0",
+            )
+            summary = f"ip={peer_ip or local} state={state} proc={proc} verdict={verdict} auth_hits={auth_hits} ptr={evidence[0].split('=', 1)[1]}"
+            findings.append({
+                "cat": "SOCKETS",
+                "sev": sev,
+                "msg": summary,
+                "target": peer_ip,
+                "pid": pid,
+                "evidence": evidence,
+            })
+    return findings
+
+
+AUTH_FAIL_RE = re.compile(
+    r"(?:Failed password|Invalid user|Connection closed by .*(?:\[preauth\]|authenticating user)|drop connection .* past MaxStartups)"
+)
+IP_RE = re.compile(r"(?:(?:::ffff:)?(?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F:]{2,})")
+SYSLOG_TS_RE = re.compile(r"^([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})")
+
+
+def parse_syslog_ts(line, now_dt):
+    m = SYSLOG_TS_RE.match(line)
+    if not m:
+        return None
+    mon_str, day_s, hh, mm, ss = m.groups()
+    month = MONTH_MAP.get(mon_str)
+    if not month:
+        return None
+    year = now_dt.year
+    try:
+        dt = datetime(year, month, int(day_s), int(hh), int(mm), int(ss), tzinfo=now_dt.tzinfo)
+        if (dt - now_dt).total_seconds() > 86400 * 7:
+            dt = datetime(year - 1, month, int(day_s), int(hh), int(mm), int(ss), tzinfo=now_dt.tzinfo)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def check_auth_spikes(flags):
+    paths = flags.get("auth_log_paths") or ["/var/log/auth.log", "/var/log/secure"]
+    auth_path = next((p for p in paths if os.path.exists(p)), None)
+    window_mins = int(flags.get("auth_window_minutes", 30))
+    cutoff = time.time() - (window_mins * 60)
+    assume_utc = bool(flags.get("auth_log_is_utc", True))
+    now_dt = datetime.now(timezone.utc) if assume_utc else datetime.now().astimezone()
+    warn_thresh = int(flags.get("auth_spike_threshold", 50))
+    red_thresh = int(flags.get("auth_spike_red_threshold", 200))
+    green_set = {normalize_ip(x) for x in flags.get("green_ips", [])}
+    red_set = {normalize_ip(x) for x in flags.get("red_ips", [])}
+    counts = {}
+    samples = {}
+
+    lines = []
+    if auth_path:
+        rc, out, _ = run_cmd(["tail", "-n", "10000", auth_path], timeout=5)
+        if rc == 0 and out:
+            lines = out.splitlines()
+    else:
+        rc, out, _ = run_cmd(["journalctl", "-u", "sshd", "--since", f"{window_mins} min ago", "--no-pager"], timeout=5)
+        if rc == 0 and out:
+            lines = out.splitlines()
+
+    if not lines:
+        return []
+
+    for line in lines:
+        ts = parse_syslog_ts(line, now_dt)
+        if ts is not None and ts < cutoff:
+            continue
+        if not AUTH_FAIL_RE.search(line):
+            continue
+        m = IP_RE.search(line)
+        if not m:
+            continue
+        ip = normalize_ip(m.group(0))
+        if not is_valid_ipv4_or_v6(ip) or ip in green_set or is_local_or_self_ip(ip) or ip_in_green_cidrs(ip, flags):
+            continue
+        counts[ip] = counts.get(ip, 0) + 1
+        samples[ip] = line.strip()[-100:]
+
+    findings = []
+    blocked_ips = get_firewalld_blocked_ips()
+    for ip, count in sorted(counts.items(), key=lambda kv: kv[1], reverse=True):
+        if ip in blocked_ips or count < warn_thresh:
+            continue
+        sev = "RED" if (count >= red_thresh or ip in red_set) else "WARN"
+        findings.append({
+            "cat": "AUTH",
+            "sev": sev,
+            "msg": f"ip={ip} ssh_fails={count} window={window_mins}m verdict=SSH_SPIKE",
+            "target": ip,
+            "pid": "",
+            "evidence": [f"hits={count}", f"window_minutes={window_mins}", f"log={auth_path or 'journald'}", f"sample={samples.get(ip, '')}"],
+        })
+    return findings
+
+
+def check_services(flags):
+    findings = []
+    _, out, _ = run_cmd(["systemctl", "list-units", "--type=service", "--all", "--no-legend", "--no-pager"])
+    for line in out.splitlines():
+        cols = line.split(None, 4)
+        if len(cols) < 4:
+            continue
+        unit, _, active, sub = cols[0], cols[1], cols[2], cols[3]
+        if unit in flags["red_units"] and active == "active":
+            findings.append({"cat": "SERVICES", "sev": "RED", "msg": f"red-flagged unit active: {unit}", "target": unit, "pid": "", "evidence": [f"state={active}/{sub}"]})
+        elif unit in flags["green_units"] and active != "active":
+            findings.append({"cat": "SERVICES", "sev": "WARN", "msg": f"core unit {unit} is {active}/{sub}", "target": unit, "pid": "", "evidence": [f"state={active}/{sub}"]})
+    return findings
+
+
+def is_protected_runtime(comm, args, flags):
+    if comm in flags.get("green_procs", []):
+        return True
+    for prefix in flags.get("protected_proc_prefixes", []):
+        if args.startswith(prefix):
+            return True
+    return False
+
+
+def check_resources_and_runtimes(flags, cpu_streaks=None):
+    if cpu_streaks is None:
+        cpu_streaks = {}
+    findings = []
+    _, out, _ = run_cmd(["ps", "-eo", "pid,pcpu,pmem,etimes,comm,args", "--no-headers"])
+    reap_enabled = bool(flags.get("cpu_reap_enabled", True))
+    min_age = int(flags.get("cpu_reap_min_age_seconds", 300))
+    cpu_thresh = float(flags.get("cpu_reap_cpu_threshold", 85.0))
+    req_samples = int(flags.get("cpu_reap_samples_required", 3))
+    seen_pids = set()
+
+    for line in out.splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 5:
+            continue
+        pid, pcpu, pmem, etimes, comm = parts[0], parts[1], parts[2], parts[3], parts[4]
+        args = parts[5] if len(parts) > 5 else comm
+
+        if pid.isdigit() and int(pid) == os.getpid():
+            continue
+        if "/usr/local/bin/symatic_guard" in args or comm == "symatic_guard":
+            continue
+
+        try:
+            cpu, mem, age = float(pcpu), float(pmem), int(etimes)
+        except ValueError:
+            continue
+
+        seen_pids.add(pid)
+        is_script = bool(re.search(r"\b(php|python3?)\b", comm))
+        suspicious_path = any(d in args for d in ("/tmp/", "/var/tmp/", "/dev/shm/"))
+        pinfo = proc_details(pid)
+
+        if cpu_streaks is not None:
+            if cpu >= cpu_thresh and age >= min_age and not is_protected_runtime(comm, args, flags):
+                cpu_streaks[pid] = cpu_streaks.get(pid, 0) + 1
+            else:
+                cpu_streaks.pop(pid, None)
+
+        sustained_cpu = (
+            reap_enabled
+            and age >= min_age
+            and cpu >= cpu_thresh
+            and not is_protected_runtime(comm, args, flags)
+            and (cpu_streaks is None or cpu_streaks.get(pid, 0) >= req_samples)
+        )
+
+        is_idle_php_fpm = (
+            "php-fpm" in comm
+            and not pinfo["fileless"]
+            and not suspicious_path
+            and cpu < 50.0
+            and mem < 35.0
+        )
+        if is_idle_php_fpm:
+            continue
+
+        if pinfo["fileless"] or suspicious_path or sustained_cpu or mem >= 35.0 or (is_script and age > 86400 and cpu >= 50.0):
+            sev = "RED" if (pinfo["fileless"] or suspicious_path or sustained_cpu or comm in ("kthreadd", "kswapd0", "xmrig")) else "WARN"
+            findings.append({
+                "cat": "RUNTIMES" if is_script else "RESOURCES",
+                "sev": sev,
+                "msg": f"pid={pid} cpu={cpu}% mem={mem}% age={age}s sustained={sustained_cpu} cmd={args[:80]}",
+                "target": comm,
+                "pid": pid,
+                "evidence": [f"exe={pinfo['exe'] or 'n/a'}", f"args={args[:140]}"],
+            })
+
+    if cpu_streaks is not None:
+        for stale_pid in list(cpu_streaks.keys()):
+            if stale_pid not in seen_pids:
+                cpu_streaks.pop(stale_pid, None)
+    return findings
+
+
+def reap_sustained_cpu_processes(findings, flags):
+    if not flags.get("cpu_reap_enabled", True):
+        return
+    min_age = int(flags.get("cpu_reap_min_age_seconds", 300))
+    cpu_thresh = float(flags.get("cpu_reap_cpu_threshold", 85.0))
+    for f in findings:
+        if f["cat"] not in ("RESOURCES", "RUNTIMES") or f["sev"] != "RED":
+            continue
+        pid = f.get("pid", "")
+        if not pid.isdigit() or int(pid) <= 2 or int(pid) == os.getpid():
+            continue
+        if "sustained=True" not in f["msg"] and not any("memfd" in ev for ev in f["evidence"]):
+            continue
+        pinfo = proc_details(pid)
+        if pinfo["fileless"] or f["target"] in ("kthreadd", "kswapd0", "xmrig"):
+            run_cmd(["kill", "-KILL", pid])
+            log_event("REAPER", "RED", f"SIGKILL fileless/miner pid={pid} comm={f['target']} msg={f['msg']}")
+        elif "sustained=True" in f["msg"]:
+            run_cmd(["kill", "-TERM", pid])
+            time.sleep(2)
+            if os.path.exists(f"/proc/{pid}"):
+                run_cmd(["kill", "-KILL", pid])
+            log_event("REAPER", "RED", f"reaped sustained CPU (>{cpu_thresh}% for >{min_age}s) pid={pid} comm={f['target']}")
+
+
+def quarantine_unit(unit):
+    if not unit or not unit.endswith(".service"):
+        return
+    run_cmd(["systemctl", "stop", unit])
+    run_cmd(["systemctl", "disable", unit])
+    unit_path = f"/etc/systemd/system/{unit}"
+    if os.path.exists(unit_path):
+        shutil.move(unit_path, os.path.join(QUARANTINE_DIR, unit))
+    run_cmd(["systemctl", "daemon-reload"])
+    log_event("SERVICES", "RED", f"quarantined unit: {unit}")
+
+
+def run_scan(flags, auto_block=False, cpu_streaks=None, reap=False):
+    prune_expired_red_ips(flags)
+    ensure_login_ip_green(flags)
+    ptr_cache = load_ptr_cache()
+
+    items = (
+        check_sockets(flags, ptr_cache=ptr_cache)
+        + check_auth_spikes(flags)
+        + check_services(flags)
+        + check_resources_and_runtimes(flags, cpu_streaks=cpu_streaks)
+    )
+    save_ptr_cache(ptr_cache)
+
+    blocks_done = 0
+    max_blocks = int(flags.get("max_auto_blocks_per_run", 10))
+    permanent_blocks = not bool(flags.get("firewalld_use_runtime_first", True))
+
+    for f in items:
+        log_event(f["cat"], f["sev"], f"{f['msg']} | " + "; ".join(f["evidence"]))
+        if auto_block and f["cat"] == "SOCKETS" and f["sev"] == "RED" and f["target"]:
+            if blocks_done < max_blocks:
+                target_ip = normalize_ip(f["target"])
+                if not is_protected_ip(target_ip, flags):
+                    add_red_ip_with_ttl(flags, target_ip, reason="auto_socket_red")
+                    if block_ip_firewalld(target_ip, flags=flags, permanent=permanent_blocks):
+                        blocks_done += 1
+
+    if reap:
+        reap_sustained_cpu_processes(items, flags)
+    return items
+
+
+def get_header_telemetry(flags):
+    ips = detect_login_ips()
+    my_ip = ips[0] if ips else (flags.get("green_ips") or ["unknown"])[0]
+    try:
+        load1, load5, load15 = os.getloadavg()
+        cpu_str = f"{load1:.2f}, {load5:.2f}, {load15:.2f}"
+    except OSError:
+        cpu_str = "n/a"
+
+    mem_str = "n/a"
+    try:
+        mem = {}
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                k, v = line.split(":", 1)
+                mem[k] = int(v.strip().split()[0])
+        total_kb = mem.get("MemTotal", 0)
+        avail_kb = mem.get("MemAvailable", 0)
+        if total_kb:
+            used_pct = (total_kb - avail_kb) / total_kb * 100.0
+            mem_str = f"{(total_kb - avail_kb) / 1048576:.1f}/{total_kb / 1048576:.1f} GiB ({used_pct:.0f}%)"
+    except OSError:
+        pass
+    return my_ip, cpu_str, mem_str
+
+
+def interactive_menu(auto_block=False, reap=False):
+    flags = load_flags()
+    ensure_login_ip_green(flags)
+    cpu_streaks = {}
+    while True:
+        items = run_scan(flags, auto_block=auto_block, cpu_streaks=cpu_streaks, reap=reap)
+        os.system("clear")
+        my_ip, cpu_str, mem_str = get_header_telemetry(flags)
+        print("=== SYMATIC GUARD SELF-CHECKING TOOLKIT (v2.1) ===")
+        print(f"My IP: {my_ip} | Load (1/5/15m): {cpu_str} | Mem: {mem_str}")
+        print(f"Green IPs: {len(flags['green_ips'])} | Red IPs (TTL): {len(flags['red_ips'])} | Auto-block: {auto_block} | Reap: {reap}\n")
+        if not items:
+            print("[OK] Self-check clean (benign mail peers & active SSH sessions protected).\n")
+        else:
+            for idx, f in enumerate(items, 1):
+                print(f"{idx:2d}. [{f['sev']}] [{f['cat']}] {f['msg']}")
+            print()
+        print("[i] Inspect #  [r] Red-flag & drop IP  [g] Green-flag IP  [u] Remove IP flag  [q] Quarantine unit  [k] Kill PID  [t] Tail log  [Enter] Refresh  [x] Exit")
+        choice = input("> ").strip().lower()
+        if choice == "x":
+            break
+        elif choice == "i":
+            n = input("Item #: ").strip()
+            if n.isdigit() and 1 <= int(n) <= len(items):
+                f = items[int(n) - 1]
+                print("\n--- EVIDENCE ---")
+                print(f["msg"])
+                for ev in f["evidence"]:
+                    print(" ", ev)
+                act = input("\nAction [r=block ip, g=green ip, u=remove flag, k=kill pid, Enter=back]: ").strip().lower()
+                target_ip = normalize_ip(f["target"])
+                if act == "r" and target_ip:
+                    add_red_ip_with_ttl(flags, target_ip, reason="manual_inspect")
+                    block_ip_firewalld(target_ip, flags=flags, permanent=True)
+                elif act == "g" and target_ip:
+                    remove_ip_from_flags(flags, target_ip, "red")
+                    flags["green_ips"] = sorted(set(flags["green_ips"] + [target_ip]))
+                    save_flags(flags)
+                elif act == "u" and target_ip:
+                    remove_ip_from_flags(flags, target_ip, "both")
+                elif act == "k" and f["pid"].isdigit():
+                    run_cmd(["kill", "-TERM", f["pid"]])
+        elif choice == "r":
+            ip = normalize_ip(input("IP to red-flag & drop: ").strip())
+            if ip:
+                add_red_ip_with_ttl(flags, ip, reason="manual_cli")
+                block_ip_firewalld(ip, flags=flags, permanent=True)
+        elif choice == "g":
+            ip = normalize_ip(input("IP to green-flag: ").strip())
+            if ip:
+                remove_ip_from_flags(flags, ip, "red")
+                flags["green_ips"] = sorted(set(flags["green_ips"] + [ip]))
+                save_flags(flags)
+        elif choice == "u":
+            ip = normalize_ip(input("IP to remove from green/red: ").strip())
+            if ip:
+                remove_ip_from_flags(flags, ip, "both")
+                if input("Also remove firewalld drop rule? [y/N]: ").strip().lower() == "y":
+                    unblock_ip_firewalld(ip, permanent=True)
+        elif choice == "q":
+            unit = input("Unit name (e.g. foo.service): ").strip()
+            if unit:
+                flags["red_units"] = sorted(set(flags["red_units"] + [unit]))
+                save_flags(flags)
+                quarantine_unit(unit)
+        elif choice == "k":
+            pid = input("PID to SIGTERM: ").strip()
+            if pid.isdigit():
+                run_cmd(["kill", "-TERM", pid])
+        elif choice == "t":
+            _, out, _ = run_cmd(["tail", "-n", "25", LOG_FILE])
+            print(out)
+            input("Press Enter...")
+
+
+def daemon_loop(interval_seconds=300, auto_block=False, reap=False):
+    flags = load_flags()
+    cpu_streaks = {}
+    log_event("DAEMON", "INFO", f"started symatic_guard daemon interval={interval_seconds}s auto_block={auto_block} reap={reap}")
+    while True:
+        try:
+            flags = load_flags()
+            run_scan(flags, auto_block=auto_block, cpu_streaks=cpu_streaks, reap=reap)
+        except Exception as e:
+            log_event("DAEMON", "WARN", f"scan error: {e}")
+        time.sleep(max(30, interval_seconds))
+
+
+def parse_arg_int(flag_name, default_val):
+    for i, arg in enumerate(sys.argv):
+        if arg == flag_name and i + 1 < len(sys.argv):
+            try:
+                return int(sys.argv[i + 1])
+            except ValueError:
+                pass
+        if arg.startswith(flag_name + "="):
+            try:
+                return int(arg.split("=", 1)[1])
+            except ValueError:
+                pass
+    return default_val
+
+
+if __name__ == "__main__":
+    auto_block = "--auto-block" in sys.argv
+    reap = "--reap-cpu" in sys.argv
+    flags_obj = load_flags()
+    ensure_login_ip_green(flags_obj)
+
+    if "--daemon" in sys.argv:
+        interval = parse_arg_int("--interval", 300)
+        daemon_loop(interval_seconds=interval, auto_block=auto_block, reap=reap)
+    elif "--scan" in sys.argv:
+        res = run_scan(flags_obj, auto_block=auto_block, reap=reap)
+        sys.exit(1 if any(x["sev"] == "RED" for x in res) else 0)
+    else:
+        interactive_menu(auto_block=auto_block, reap=reap)

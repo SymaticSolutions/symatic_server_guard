@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import time
+from datetime import datetime, timezone
+
+#install path: /usr/local/bin/symatic_cup_reaper
+
+CONFIG_PATH = "/etc/symatic_cpu_reaper.json"
+LOG_FILE = "/var/log/symatic_cpu_reaper.log"
+
+DEFAULT_CONFIG = {
+    "poll_interval_seconds": 60,
+    "min_age_seconds": 300,          # 5 minutes
+    "cpu_threshold": 85.0,
+    "samples_required": 5,           # 5 * 60s = 5 minutes of consecutive high CPU
+    "kill_grace_seconds": 3,
+    "kill_fileless_immediately": True,
+    "green_procs": [
+        "sshd", "lscpd", "lshttpd", "litespeed", "lswsgi", "lsphp",
+        "mariadbd", "mysqld", "master", "smtpd", "cleanup", "qmgr",
+        "dovecot", "imap-login", "imap", "auth", "opendkim",
+        "pure-ftpd-mysql", "redis-server", "spamd", "MailScanner",
+        "fail2ban-server", "pdns_server", "systemd-journald",
+        "kworker", "ksoftirqd", "kthreadd", "kswapd0", "migration", "rcu_gp",
+    ],
+    "protected_cmdline_prefixes": [
+        "/usr/local/CyberCP/",
+        "/usr/local/lsws/",
+        "/usr/local/lscp/",
+        "/opt/imunify",
+        "/usr/sbin/mysqld",
+        "/usr/sbin/mariadbd",
+        "/usr/lib/postgresql",
+    ],
+    "miner_comm_patterns": [
+        "xmrig", "minerd", "cpuminer", "kdevtmpfsi", "kinsing",
+        "stratum", "moneroocean", "nanopool",
+    ],
+}
+
+
+def log_event(level, msg):
+    os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with open(LOG_FILE, "a", encoding="utf-8") as f:
+        f.write(f"{ts} [{level}] {msg}\n")
+
+
+def load_config():
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                user_cfg = json.load(f)
+            if isinstance(user_cfg, dict):
+                for k, v in user_cfg.items():
+                    cfg[k] = v
+        except Exception as e:
+            log_event("WARN", f"failed reading {CONFIG_PATH}: {e}")
+    return cfg
+
+
+def run_cmd(args, timeout=5):
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+        return p.returncode, p.stdout, p.stderr
+    except Exception as e:
+        return 1, "", str(e)
+
+
+def get_proc_exe(pid):
+    try:
+        return os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return ""
+
+
+def is_fileless_exe(exe_path):
+    return ("memfd" in exe_path) or ("(deleted)" in exe_path)
+
+
+def is_protected(comm, args, cfg):
+    if comm in cfg.get("green_procs", []):
+        return True
+    for prefix in cfg.get("protected_cmdline_prefixes", []):
+        if args.startswith(prefix):
+            return True
+    return False
+
+
+def matches_miner_signature(comm, args, exe_path, cfg):
+    hay = f"{comm} {args} {exe_path}".lower()
+    return any(pat.lower() in hay for pat in cfg.get("miner_comm_patterns", []))
+
+
+def reap_pid(pid, reason, cfg, force_kill=False):
+    if not pid.isdigit() or int(pid) <= 2 or int(pid) == os.getpid():
+        return
+    if not os.path.exists(f"/proc/{pid}"):
+        return
+    if force_kill:
+        run_cmd(["kill", "-KILL", pid])
+        log_event("REAP", f"SIGKILL pid={pid} reason={reason}")
+        return
+    run_cmd(["kill", "-TERM", pid])
+    time.sleep(max(1, int(cfg.get("kill_grace_seconds", 3))))
+    if os.path.exists(f"/proc/{pid}"):
+        run_cmd(["kill", "-KILL", pid])
+        log_event("REAP", f"SIGTERM->SIGKILL pid={pid} reason={reason}")
+    else:
+        log_event("REAP", f"SIGTERM pid={pid} reason={reason}")
+
+
+def main_loop():
+    cfg = load_config()
+    interval = max(15, int(cfg.get("poll_interval_seconds", 60)))
+    log_event("INFO", f"symatic_cpu_reaper started interval={interval}s config={CONFIG_PATH}")
+    streaks = {}
+
+    while True:
+        cfg = load_config()
+        interval = max(15, int(cfg.get("poll_interval_seconds", 60)))
+        min_age = int(cfg.get("min_age_seconds", 300))
+        cpu_thresh = float(cfg.get("cpu_threshold", 85.0))
+        samples_req = int(cfg.get("samples_required", 5))
+        kill_fileless = bool(cfg.get("kill_fileless_immediately", True))
+
+        rc, out, _ = run_cmd(["ps", "-eo", "pid,pcpu,pmem,etimes,comm,args", "--no-headers"])
+        seen = set()
+
+        if rc == 0 and out:
+            for line in out.splitlines():
+                parts = line.split(None, 5)
+                if len(parts) < 5:
+                    continue
+                pid, pcpu, pmem, etimes, comm = parts[0], parts[1], parts[2], parts[3], parts[4]
+                args = parts[5] if len(parts) > 5 else comm
+
+                if not pid.isdigit() or int(pid) <= 2 or int(pid) == os.getpid():
+                    continue
+                if "symatic_cpu_reaper" in args:
+                    continue
+
+                try:
+                    cpu = float(pcpu)
+                    age = int(etimes)
+                except ValueError:
+                    continue
+
+                seen.add(pid)
+                exe_path = get_proc_exe(pid)
+                fileless = is_fileless_exe(exe_path)
+                suspicious_dir = any(d in args for d in ("/tmp/", "/var/tmp/", "/dev/shm/"))
+                miner_sig = matches_miner_signature(comm, args, exe_path, cfg)
+
+                if kill_fileless and (fileless or miner_sig):
+                    reap_pid(
+                        pid,
+                        f"fileless={fileless} miner_sig={miner_sig} comm={comm} cmd={args[:100]}",
+                        cfg,
+                        force_kill=True,
+                    )
+                    streaks.pop(pid, None)
+                    continue
+
+                if is_protected(comm, args, cfg):
+                    streaks.pop(pid, None)
+                    continue
+
+                if cpu >= cpu_thresh and age >= min_age:
+                    streaks[pid] = streaks.get(pid, 0) + 1
+                    if streaks[pid] >= samples_req:
+                        reap_pid(
+                            pid,
+                            f"sustained_cpu={cpu}% age={age}s samples={streaks[pid]} comm={comm} cmd={args[:100]}",
+                            cfg,
+                            force_kill=suspicious_dir,
+                        )
+                        streaks.pop(pid, None)
+                else:
+                    streaks.pop(pid, None)
+
+        for stale in list(streaks.keys()):
+            if stale not in seen:
+                streaks.pop(stale, None)
+
+        time.sleep(interval)
+
+
+if __name__ == "__main__":
+    main_loop()
