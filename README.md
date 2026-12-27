@@ -2,6 +2,10 @@
 
 Symatic Server Guard is a root-oriented Linux server security and resource-monitoring toolkit.
 
+Current release: **1.0**.
+
+> **Warning:** This software can block network addresses, stop services, and terminate processes. Review the source and configuration and test on a non-production host before enabling automated actions.
+
 It contains:
 
 - `symatic_guard`: interactive and daemon-based checks for network connections, SSH authentication spikes, systemd services, CPU and memory use, fileless processes, suspicious paths, and sustained high CPU use.
@@ -22,8 +26,12 @@ The scripts write UTC timestamped events to `/var/log/symatic_guard.log` and `/v
 - Protects active SSH login IP addresses, loopback/link-local addresses, configured green IPs and CIDRs.
 - Supports temporary or permanent Firewalld rich-rule blocks.
 - Supports manually or automatically red-flagging IP addresses with TTL expiry.
+- Uses a safe pre-kill session guard for manual PID termination.
+- When red-flagging an IP from the interactive menu, identifies matching `sshd` PIDs and applies the same session protection before terminating them.
+- Refuses to terminate PIDs owned by the current admin session, kernel PIDs 1 and 2, shell or SFTP descendants, or processes associated with an active shell session.
+- Can prompt before forcing a protected active session or shell to receive SIGTERM.
 - Can quarantine a systemd service unit by stopping and disabling it and moving its unit file to `/root/symatic_guard_quarantine`.
-- Provides interactive actions to inspect findings, block or green-flag IPs, remove flags, kill a PID, quarantine a unit, and tail the log.
+- Provides interactive actions to inspect findings, block or green-flag IPs, remove flags, safely terminate a PID, quarantine a unit, and tail the log.
 
 ### Symatic CPU Reaper
 
@@ -49,25 +57,23 @@ The scripts are designed primarily for servers that use Firewalld and systemd. T
 
 ### 1. Review and test the scripts
 
-Review the source and default protected lists before installing it:
+From the repository root, review the source and default protected lists before installing:
 
 ```bash
-sudo less {project_directory}/symatic_server_guard/symatic_guard
-sudo less {project_directory}/symatic_server_guard/symatic_cpu_reaper
-sudo less {project_directory}/symatic_server_guard/symatic_cpu_reaper.service
+less ./symatic_guard
+less ./symatic_cpu_reaper
+less ./symatic_cpu_reaper.service
 ```
 
 ### 2. Install Symatic Guard
 
 ```bash
 sudo install -o root -g root -m 0755 \
-  {project_directory}/symatic_server_guard/symatic_guard \
+  ./symatic_guard \
   /usr/local/bin/symatic_guard
-
-sudo chmod +x /usr/local/bin/symatic_guard
 ```
 
-On its first run, Symatic Guard creates:
+The installed file is executable and can be run by name as `symatic_guard` when `/usr/local/bin` is in `PATH`. On its first run, Symatic Guard creates:
 
 - `/var/lib/symatic_guard/flags.json`
 - `/var/lib/symatic_guard/ptr_cache.json`
@@ -80,13 +86,11 @@ Review `/var/lib/symatic_guard/flags.json` before enabling automatic blocking or
 
 ```bash
 sudo install -o root -g root -m 0755 \
-  {project_directory}/symatic_server_guard/symatic_cpu_reaper \
+  ./symatic_cpu_reaper \
   /usr/local/bin/symatic_cpu_reaper
 
-sudo chmod +x /usr/local/bin/symatic_cpu_reaper
-
 sudo install -o root -g root -m 0644 \
-  {project_directory}/symatic_server_guard/symatic_cpu_reaper.service \
+  ./symatic_cpu_reaper.service \
   /etc/systemd/system/symatic-cpu-reaper.service
 
 sudo systemctl daemon-reload
@@ -113,14 +117,11 @@ Create or edit `/etc/symatic_cpu_reaper.json` as needed:
   "cpu_threshold": 85.0,
   "samples_required": 5,
   "kill_grace_seconds": 3,
-  "kill_fileless_immediately": true,
-  "green_procs": [],
-  "protected_cmdline_prefixes": [],
-  "miner_comm_patterns": []
+  "kill_fileless_immediately": true
 }
 ```
 
-An incomplete JSON object can replace individual defaults; omit keys that should retain their default values. Invalid JSON disables the user configuration and logs a warning while continuing with defaults.
+User configuration values override matching defaults. Omit list keys such as `green_procs`, `protected_cmdline_prefixes`, and `miner_comm_patterns` to retain the built-in protections; setting one to an empty list removes that protection list. Invalid JSON is logged as a warning and the reaper continues with defaults.
 
 Then start and verify the service:
 
@@ -149,12 +150,12 @@ sudo symatic_guard
 
 The menu refreshes findings and provides these actions:
 
-- `i`: inspect an item and optionally red-flag, green-flag, remove a flag, or kill its PID.
-- `r`: red-flag and permanently block an IP.
+- `i`: inspect an item and optionally red-flag, green-flag, remove a flag, or safely terminate its PID.
+- `r`: red-flag and permanently block an IP, then locate matching `sshd` PIDs and attempt safe termination.
 - `g`: green-flag an IP.
 - `u`: remove an IP from the green/red lists and optionally remove its Firewalld rule.
 - `q`: add a unit to red units and quarantine it.
-- `k`: send SIGTERM to a PID.
+- `k`: send SIGTERM to a PID after the active-shell/session safety check. You may be prompted before forcing a protected process.
 - `t`: show the Symatic Guard log.
 - `Enter`: refresh.
 - `x`: exit.
@@ -250,6 +251,8 @@ sudo systemctl status symatic-cpu-reaper.service
 - Permanent blocking reloads Firewalld and may affect the whole host.
 - Quarantine actions stop and disable a unit and move its unit file outside `/etc/systemd/system`; restored/recovered services require manual review.
 - Process termination can disrupt legitimate workload, database operations, mail services, web processes, and administrative tools.
+- The manual PID safety guard is heuristic: it recognizes known shells and session descendants but can miss renamed shells or unusual process relationships.
+- Automatic `--reap-cpu` termination follows the CPU reaper logic and does not use the interactive manual shell/session prompt; review protected processes and enable it cautiously.
 - External peer classification can be incomplete because reverse DNS, logs, and `/proc` information may be unavailable or misleading.
 - Authentication-log parsing assumes the configured timezone behavior and may depend on distro-specific log formats.
 - The scripts do not continuously scan the disk for malware, cryptographically verify binaries, or provide patch management.
@@ -257,6 +260,7 @@ sudo systemctl status symatic-cpu-reaper.service
 - The CPU reaper does not remove malicious files or investigate how a process was started.
 - Running Symatic Guard in daemon mode requires a separate systemd or process-supervisor configuration; no Symatic Guard service unit is included.
 - The reaper and Symatic Guard may issue competing kill decisions if both are enabled.
+- The built-in green IP list starts empty. Add trusted administrator and service addresses to `/var/lib/symatic_guard/flags.json` before using automated blocking.
 
 ## Safety Recommendations
 
@@ -281,3 +285,9 @@ This software is provided **as-is**, without warranty of any kind, express or im
 - any direct, indirect, incidental, special, exemplary, or consequential losses arising from the use or inability to use this script.
 
 You are solely responsible for reviewing the source, testing in a non-production environment, securing backups, validating protected resources, and deciding whether to enable blocking or reaping actions. Use of this script is entirely at your own risk.
+
+## Development and Support
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for local checks and contribution guidance. Report suspected vulnerabilities privately as described in [SECURITY.md](SECURITY.md); do not post exploitable details in a public issue.
+
+This project is distributed under the [MIT License](LICENSE). See [CHANGELOG.md](CHANGELOG.md) for release notes.

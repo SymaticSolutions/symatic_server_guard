@@ -1,4 +1,11 @@
 #!/usr/bin/env python3
+# Symatic Guard - Linux server security and resource monitoring.
+# Author: Symatic Solutions LLP
+# Copyright (c) 2026 Symatic Solutions LLP
+# SPDX-License-Identifier: MIT
+# Version: 1.0
+# Project: https://github.com/SymaticSolutions/symatic_server_guard
+
 import ipaddress
 import json
 import os
@@ -10,9 +17,6 @@ import sys
 import time
 from datetime import datetime, timezone
 
-# version 2.2 - Safe pre-kill SSH shell/session guard, admin-shell protection,
-# and safe PID termination helpers.
-
 STATE_DIR = "/var/lib/symatic_guard"
 QUARANTINE_DIR = "/root/symatic_guard_quarantine"
 STATE_FILE = os.path.join(STATE_DIR, "flags.json")
@@ -23,7 +27,7 @@ MAIL_PORTS = {"25", "465", "587", "993", "995", "143", "110"}
 PROTECTED_PORTS = {"22", "80", "443", "8090", "25", "465", "587", "993", "995", "143", "110"}
 
 DEFAULT_FLAGS = {
-    "green_ips": ["110.226.115.237"],
+    "green_ips": [],
     "green_cidrs": [],
     "red_ips": [],
     "red_ip_expiry": {},
@@ -878,7 +882,7 @@ def interactive_menu(auto_block=False, reap=False):
         items = run_scan(flags, auto_block=auto_block, cpu_streaks=cpu_streaks, reap=reap)
         os.system("clear")
         my_ip, cpu_str, mem_str = get_header_telemetry(flags)
-        print("=== SYMATIC GUARD SELF-CHECKING TOOLKIT (v2.2) ===")
+        print("=== SYMATIC GUARD SELF-CHECKING TOOLKIT (v1.0) ===")
         print(f"My IP: {my_ip} | Load (1/5/15m): {cpu_str} | Mem: {mem_str}")
         print(f"Green IPs: {len(flags['green_ips'])} | Red IPs (TTL): {len(flags['red_ips'])} | Auto-block: {auto_block} | Reap: {reap}\n")
         if not items:
